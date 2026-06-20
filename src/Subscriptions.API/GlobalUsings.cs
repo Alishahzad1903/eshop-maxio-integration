@@ -1,0 +1,9 @@
+global using Asp.Versioning;
+global using Asp.Versioning.Conventions;
+global using eShop.ServiceDefaults;
+global using eShop.Subscriptions.API;
+global using eShop.Subscriptions.API.Apis;
+global using eShop.Subscriptions.API.Maxio;
+global using eShop.Subscriptions.API.Maxio.Models;
+global using eShop.Subscriptions.API.Model;
+global using Microsoft.Extensions.Options;

@@ -1,0 +1,98 @@
+@page "/subscriptions/plans"
+@using Microsoft.AspNetCore.Components.Authorization
+@attribute [StreamRendering]
+@inject SubscriptionsService SubscriptionsService
+@inject NavigationManager Nav
+
+<PageTitle>Subscription plans | AdventureWorks</PageTitle>
+<SectionContent SectionName="page-header-title">Subscription plans</SectionContent>
+<SectionContent SectionName="page-header-subtitle">Recurring access to AdventureWorks Pro features.</SectionContent>
+
+<div class="plans-page">
+    @if (loadError is not null)
+    {
+        <p class="plans-error">Couldn't load plans: @loadError</p>
+    }
+    else if (plans is null)
+    {
+        <p>Loading plans...</p>
+    }
+    else if (plans.Length == 0)
+    {
+        <p>No subscription plans are configured yet.</p>
+    }
+    else
+    {
+        <ul class="plans-list">
+            @foreach (var plan in plans)
+            {
+                <li class="plan-card">
+                    <h2 class="plan-name">@plan.Name</h2>
+                    @if (!string.IsNullOrWhiteSpace(plan.Description))
+                    {
+                        <p class="plan-description">@plan.Description</p>
+                    }
+                    <p class="plan-price">
+                        <span class="plan-price-amount">$@plan.PriceUsd.ToString("0.00")</span>
+                        <span class="plan-price-period"> / @plan.IntervalUnit</span>
+                    </p>
+                    <AuthorizeView>
+                        <Authorized>
+                            <form method="post" @formname="@($"subscribe-{plan.Handle}")" @onsubmit="@(() => SubscribeAsync(plan.Handle))">
+                                <AntiforgeryToken />
+                                <button type="submit" class="plan-subscribe" disabled="@(busyHandle == plan.Handle)">
+                                    @(busyHandle == plan.Handle ? "Subscribing..." : "Subscribe")
+                                </button>
+                            </form>
+                        </Authorized>
+                        <NotAuthorized>
+                            <a class="plan-subscribe plan-subscribe-signin" href="@($"user/login?returnUrl=/subscriptions/plans")">Sign in to subscribe</a>
+                        </NotAuthorized>
+                    </AuthorizeView>
+                    @if (subscribeError is not null && busyHandle == plan.Handle)
+                    {
+                        <p class="plan-error">@subscribeError</p>
+                    }
+                </li>
+            }
+        </ul>
+    }
+</div>
+
+@code {
+    private PlanRecord[]? plans;
+    private string? loadError;
+    private string? busyHandle;
+    private string? subscribeError;
+
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            plans = await SubscriptionsService.GetPlansAsync();
+        }
+        catch (Exception ex)
+        {
+            loadError = ex.Message;
+        }
+    }
+
+    private async Task SubscribeAsync(string productHandle)
+    {
+        busyHandle = productHandle;
+        subscribeError = null;
+        try
+        {
+            var subscription = await SubscriptionsService.SubscribeAsync(productHandle);
+            Nav.NavigateTo($"/subscriptions/mine#sub-{subscription.Id}");
+        }
+        catch (SubscriptionsServiceException ex)
+        {
+            subscribeError = ex.Message;
+        }
+        finally
+        {
+            busyHandle = null;
+        }
+    }
+}

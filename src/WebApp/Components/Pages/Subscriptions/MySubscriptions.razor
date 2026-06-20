@@ -1,0 +1,340 @@
+@page "/subscriptions/mine"
+@attribute [Authorize]
+@rendermode InteractiveServer
+@inject SubscriptionsService SubscriptionsService
+
+<PageTitle>My subscriptions | AdventureWorks</PageTitle>
+<SectionContent SectionName="page-header-title">My subscriptions</SectionContent>
+
+<div class="subs">
+    @if (loadError is not null)
+    {
+        <p class="subs-error">@loadError</p>
+    }
+    else if (subscriptions is null)
+    {
+        <p>Loading...</p>
+    }
+    else if (subscriptions.Length == 0)
+    {
+        <p>You don't have any subscriptions yet. <a href="/subscriptions/plans">Browse plans</a>.</p>
+    }
+    else
+    {
+        @foreach (var sub in subscriptions)
+        {
+            <article id="@($"sub-{sub.Id}")" class="sub-card">
+                <header class="sub-card-header">
+                    <div>
+                        <h2 class="sub-card-name">@sub.ProductName <span class="sub-card-handle">(@sub.ProductHandle)</span></h2>
+                        <p class="sub-card-meta">
+                            $@sub.PriceUsd.ToString("0.00") / @sub.IntervalUnit · Subscription #@sub.Id
+                        </p>
+                    </div>
+                    <span class="sub-state sub-state-@sub.State.ToLowerInvariant()">@sub.State</span>
+                </header>
+
+                <dl class="sub-card-details">
+                    @if (sub.ActivatedAt is not null)
+                    {
+                        <dt>Activated</dt>
+                        <dd>@sub.ActivatedAt.Value.ToString("yyyy-MM-dd")</dd>
+                    }
+                    @if (sub.CurrentPeriodEndsAt is not null)
+                    {
+                        <dt>Current period ends</dt>
+                        <dd>@sub.CurrentPeriodEndsAt.Value.ToString("yyyy-MM-dd")</dd>
+                    }
+                    @if (sub.NextAssessmentAt is not null)
+                    {
+                        <dt>Next billing</dt>
+                        <dd>@sub.NextAssessmentAt.Value.ToString("yyyy-MM-dd")</dd>
+                    }
+                    @if (sub.CancelAtEndOfPeriod)
+                    {
+                        <dt>Scheduled cancel</dt>
+                        <dd>Will cancel at end of current period.</dd>
+                    }
+                </dl>
+
+                @* ---------- Usage panel (UC2) ---------- *@
+                <section class="sub-section">
+                    <h3>Pay-as-you-go usage</h3>
+                    @if (usageBySub.TryGetValue(sub.Id, out var summary) && summary is not null)
+                    {
+                        <p class="sub-usage-summary">
+                            <strong>@summary.PeriodToDateUnitBalance</strong> @summary.ComponentName this period
+                            ($@summary.PeriodToDateChargeUsd.ToString("0.00") at $@summary.UnitPriceUsd.ToString("0.0000") / unit)
+                        </p>
+                    }
+                    else
+                    {
+                        <p>Loading usage…</p>
+                    }
+                    @{ var qBuf = quantityBySub.GetValueOrDefault(sub.Id, 1L); var mBuf = memoBySub.GetValueOrDefault(sub.Id, ""); }
+                    <div class="sub-form-row">
+                        <label>
+                            Quantity
+                            <input type="number" min="-1000000" max="1000000"
+                                   value="@qBuf"
+                                   @oninput="@(e => quantityBySub[sub.Id] = long.TryParse(e.Value?.ToString(), out var v) ? v : 1L)" />
+                        </label>
+                        <label class="grow">
+                            Memo
+                            <input type="text" maxlength="200"
+                                   value="@mBuf"
+                                   @oninput="@(e => memoBySub[sub.Id] = e.Value?.ToString() ?? string.Empty)" />
+                        </label>
+                        <button type="button" class="btn-primary" disabled="@IsBusy(sub.Id)" @onclick="@(() => ReportUsageAsync(sub.Id))">
+                            Report usage
+                        </button>
+                    </div>
+                    @if (errors.TryGetValue($"usage-{sub.Id}", out var usageErr))
+                    {
+                        <p class="sub-error">@usageErr</p>
+                    }
+                </section>
+
+                @* ---------- Plan change (UC3) ---------- *@
+                <section class="sub-section">
+                    <h3>Change plan</h3>
+                    @{
+                        var others = (plans ?? Array.Empty<PlanRecord>()).Where(p => p.Handle != sub.ProductHandle).ToArray();
+                        var selectedTarget = targetBySub.GetValueOrDefault(sub.Id, others.FirstOrDefault()?.Handle ?? string.Empty);
+                    }
+                    @if (others.Length == 0)
+                    {
+                        <p>No alternate plans configured.</p>
+                    }
+                    else
+                    {
+                        <div class="sub-form-row">
+                            <label>
+                                Target plan
+                                <select @onchange="@(e => targetBySub[sub.Id] = e.Value?.ToString() ?? string.Empty)">
+                                    @foreach (var p in others)
+                                    {
+                                        <option value="@p.Handle" selected="@(p.Handle == selectedTarget)">@p.Name — $@p.PriceUsd.ToString("0.00")/@p.IntervalUnit</option>
+                                    }
+                                </select>
+                            </label>
+                            <button type="button" class="btn-secondary"
+                                    disabled="@(IsBusy(sub.Id) || string.IsNullOrWhiteSpace(selectedTarget))"
+                                    @onclick="@(() => PreviewPlanChangeAsync(sub.Id, selectedTarget))">
+                                Preview
+                            </button>
+                        </div>
+                        @if (previewBySub.TryGetValue(sub.Id, out var pv) && pv is not null)
+                        {
+                            <div class="sub-preview">
+                                <p>
+                                    Move from <strong>@pv.FromProductHandle</strong> to <strong>@pv.ToProductHandle</strong>:
+                                </p>
+                                <ul>
+                                    <li>Prorated adjustment: <strong>$@pv.ProratedAdjustmentUsd.ToString("0.00")</strong> (@pv.ProratedAdjustmentInCents cents)</li>
+                                    <li>Payment due now: <strong>$@pv.PaymentDueUsd.ToString("0.00")</strong></li>
+                                </ul>
+                                <div class="sub-form-row">
+                                    <button type="button" class="btn-primary" disabled="@IsBusy(sub.Id)"
+                                            @onclick="@(() => CommitPlanChangeAsync(sub.Id, pv.ToProductHandle ?? selectedTarget, "Immediate", pv.ProratedAdjustmentInCents))">
+                                        Apply now (prorated)
+                                    </button>
+                                    <button type="button" class="btn-secondary" disabled="@IsBusy(sub.Id)"
+                                            @onclick="@(() => CommitPlanChangeAsync(sub.Id, pv.ToProductHandle ?? selectedTarget, "AtRenewal", null))">
+                                        Apply at next renewal
+                                    </button>
+                                </div>
+                            </div>
+                        }
+                        @if (errors.TryGetValue($"plan-{sub.Id}", out var planErr))
+                        {
+                            <p class="sub-error">@planErr</p>
+                        }
+                    }
+                </section>
+
+                @* ---------- Lifecycle actions (UC4) ---------- *@
+                <section class="sub-section">
+                    <h3>Lifecycle</h3>
+                    <div class="sub-form-row">
+                        @if (sub.State == "active")
+                        {
+                            <button type="button" class="btn-secondary" disabled="@IsBusy(sub.Id)"
+                                    @onclick="@(() => ApplyLifecycleAsync(sub.Id, "Pause", null, null))">Pause</button>
+                            @if (!sub.CancelAtEndOfPeriod)
+                            {
+                                <button type="button" class="btn-secondary" disabled="@IsBusy(sub.Id)"
+                                        @onclick="@(() => ApplyLifecycleAsync(sub.Id, "Cancel", "EndOfPeriod", "User initiated EOP cancel"))">
+                                    Cancel at end of period
+                                </button>
+                            }
+                            <button type="button" class="btn-danger" disabled="@IsBusy(sub.Id)"
+                                    @onclick="@(() => ApplyLifecycleAsync(sub.Id, "Cancel", "Immediate", "User initiated cancel"))">
+                                Cancel now
+                            </button>
+                        }
+                        else if (sub.State == "on_hold")
+                        {
+                            <button type="button" class="btn-primary" disabled="@IsBusy(sub.Id)"
+                                    @onclick="@(() => ApplyLifecycleAsync(sub.Id, "Resume", null, null))">Resume</button>
+                            <button type="button" class="btn-danger" disabled="@IsBusy(sub.Id)"
+                                    @onclick="@(() => ApplyLifecycleAsync(sub.Id, "Cancel", "Immediate", "User initiated cancel"))">
+                                Cancel now
+                            </button>
+                        }
+                        else if (sub.State == "canceled" || sub.State == "trial_ended")
+                        {
+                            <button type="button" class="btn-primary" disabled="@IsBusy(sub.Id)"
+                                    @onclick="@(() => ApplyLifecycleAsync(sub.Id, "Reactivate", null, null))">Reactivate</button>
+                        }
+                        else
+                        {
+                            <p>No lifecycle actions available from state '@sub.State'.</p>
+                        }
+                    </div>
+                    @if (errors.TryGetValue($"lifecycle-{sub.Id}", out var lcErr))
+                    {
+                        <p class="sub-error">@lcErr</p>
+                    }
+                </section>
+            </article>
+        }
+    }
+</div>
+
+@code {
+    private SubscriptionRecord[]? subscriptions;
+    private PlanRecord[]? plans;
+    private readonly Dictionary<int, UsageSummaryRecord?> usageBySub = new();
+    private readonly Dictionary<int, PlanChangePreviewRecord?> previewBySub = new();
+    private readonly Dictionary<int, string> targetBySub = new();
+    private readonly Dictionary<int, long> quantityBySub = new();
+    private readonly Dictionary<int, string> memoBySub = new();
+    private readonly HashSet<int> busy = new();
+    private readonly Dictionary<string, string> errors = new();
+    private string? loadError;
+
+    protected override async Task OnInitializedAsync()
+    {
+        await RefreshAsync();
+    }
+
+    private async Task RefreshAsync()
+    {
+        try
+        {
+            var (subs, allPlans) = (
+                await SubscriptionsService.GetMyAsync(),
+                await SubscriptionsService.GetPlansAsync());
+            subscriptions = subs ?? Array.Empty<SubscriptionRecord>();
+            plans = allPlans ?? Array.Empty<PlanRecord>();
+            loadError = null;
+
+            foreach (var sub in subscriptions)
+            {
+                try
+                {
+                    usageBySub[sub.Id] = await SubscriptionsService.GetUsageAsync(sub.Id);
+                }
+                catch (SubscriptionsServiceException ex)
+                {
+                    errors[$"usage-{sub.Id}"] = ex.Message;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            loadError = ex.Message;
+        }
+    }
+
+    private bool IsBusy(int id) => busy.Contains(id);
+
+    private async Task ReportUsageAsync(int subId)
+    {
+        var qty = quantityBySub.GetValueOrDefault(subId, 1L);
+        var memo = memoBySub.GetValueOrDefault(subId, string.Empty);
+        if (qty == 0)
+        {
+            errors[$"usage-{subId}"] = "Quantity must be non-zero.";
+            return;
+        }
+        busy.Add(subId);
+        errors.Remove($"usage-{subId}");
+        try
+        {
+            var result = await SubscriptionsService.ReportUsageAsync(subId, qty, memo, idempotencyKey: null);
+            usageBySub[subId] = await SubscriptionsService.GetUsageAsync(subId);
+            quantityBySub[subId] = 1;
+            memoBySub[subId] = string.Empty;
+        }
+        catch (SubscriptionsServiceException ex)
+        {
+            errors[$"usage-{subId}"] = ex.Message;
+        }
+        finally
+        {
+            busy.Remove(subId);
+        }
+    }
+
+    private async Task PreviewPlanChangeAsync(int subId, string targetHandle)
+    {
+        if (string.IsNullOrWhiteSpace(targetHandle)) return;
+        busy.Add(subId);
+        errors.Remove($"plan-{subId}");
+        try
+        {
+            previewBySub[subId] = await SubscriptionsService.PreviewPlanChangeAsync(subId, targetHandle);
+        }
+        catch (SubscriptionsServiceException ex)
+        {
+            errors[$"plan-{subId}"] = ex.Message;
+            previewBySub.Remove(subId);
+        }
+        finally
+        {
+            busy.Remove(subId);
+        }
+    }
+
+    private async Task CommitPlanChangeAsync(int subId, string targetHandle, string timing, long? expectedCents)
+    {
+        if (string.IsNullOrWhiteSpace(targetHandle)) return;
+        busy.Add(subId);
+        errors.Remove($"plan-{subId}");
+        try
+        {
+            await SubscriptionsService.CommitPlanChangeAsync(subId, targetHandle, timing, expectedCents);
+            previewBySub.Remove(subId);
+            await RefreshAsync();
+        }
+        catch (SubscriptionsServiceException ex)
+        {
+            errors[$"plan-{subId}"] = ex.Message;
+        }
+        finally
+        {
+            busy.Remove(subId);
+        }
+    }
+
+    private async Task ApplyLifecycleAsync(int subId, string action, string? cancelTiming, string? message)
+    {
+        busy.Add(subId);
+        errors.Remove($"lifecycle-{subId}");
+        try
+        {
+            await SubscriptionsService.ApplyLifecycleAsync(subId, action, cancelTiming, message);
+            await RefreshAsync();
+        }
+        catch (SubscriptionsServiceException ex)
+        {
+            errors[$"lifecycle-{subId}"] = ex.Message;
+        }
+        finally
+        {
+            busy.Remove(subId);
+        }
+    }
+}
